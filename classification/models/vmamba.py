@@ -163,27 +163,56 @@ class SoftmaxSpatial(nn.Softmax):
 
 # =====================================================
 class mamba_init:
+    """
+    Mamba 核心参数初始化
+    初始化 SSM 模型的关键参数：dt 投影层、A_log 和 D，确保训练初期的数值稳定性
+    - dt 是时间步长参数，控制离散化的精度，且在 Mamba 中是输入依赖的（随输入 u_t 动态变化）
+      选择性的核心，模型可以根据输入内容调整关注的时间范围（短距离 / 长距离依赖）
+    """
     @staticmethod
     def dt_init(dt_rank, d_inner, dt_scale=1.0, dt_init="random", dt_min=0.001, dt_max=0.1, dt_init_floor=1e-4):
+        """
+        初始化时间步长(dt)投影层
+
+        dt_proj 需要学习如何根据输入特征调整 dt 的值
+        - 输入维度：dt_rank
+        - 输出维度：d_inner
+        - dt_proj 的作用是线性变化，后续还需要通过 softplus 激活，生成 dt 的最终值
+        """
+        # 线性投影层定义
+        # 输入维度为dt_rank（用于计算dt的特征维度），输出维度为d_inner（与输入u_t的维度匹配）
         dt_proj = nn.Linear(dt_rank, d_inner, bias=True)
 
+        # 权重(W)初始化
         # Initialize special dt projection to preserve variance at initialization
+        # 设置权重的标准差，保持初始化时的方差稳定
         dt_init_std = dt_rank**-0.5 * dt_scale
+        # 权重设为固定值
         if dt_init == "constant":
             nn.init.constant_(dt_proj.weight, dt_init_std)
+        # 权重在 [-dt_init_std, dt_init_std] 范围内均匀分布
         elif dt_init == "random":
             nn.init.uniform_(dt_proj.weight, -dt_init_std, dt_init_std)
         else:
             raise NotImplementedError
 
+        # 偏置(b)初始化
         # Initialize dt bias so that F.softplus(dt_bias) is between dt_min and dt_max
+        # 先随机生成dt：在[dt_min, dt_max]内取对数均匀分布
         dt = torch.exp(
+            # 生成形状为(d_inner,)、取值在[0, 1)区间的均匀分布随机张量，并映射到对数区间
             torch.rand(d_inner) * (math.log(dt_max) - math.log(dt_min))
             + math.log(dt_min)
-        ).clamp(min=dt_init_floor)
+        ).clamp(min=dt_init_floor)  # clamp(min=dt_init_floor) 确保dt中所有元素都不小于dt_init_floor
         # Inverse of softplus: https://github.com/pytorch/pytorch/issues/72759
+        # 计算softplus的逆函数
+        # 因为softplus(x) = log(1 + exp(x))，其逆为x = dt + log(-exp(-dt))
         inv_dt = dt + torch.log(-torch.expm1(-dt))
+        # 避免初始化赋值操作被记录到计算图（节省资源），但不会改变参数的可学习性
         with torch.no_grad():
+            # 将 inv_dt 的值深拷贝到 dt_proj.bias 中（直接修改偏置的数值）
+            # 初始化bias时用softplus的逆函数
+            # 主要是为了让训练初期（输入特征接近 0 时）的dt正好等于预设的[dt_min, dt_max]范围内的值，保证数值稳定性。
             dt_proj.bias.copy_(inv_dt)
         # Our initialization would set all Linear.bias to zero, need to mark this one as _no_reinit
         # dt_proj.bias._no_reinit = True
@@ -192,19 +221,38 @@ class mamba_init:
 
     @staticmethod
     def A_log_init(d_state, d_inner, copies=-1, device=None, merge=True):
+        """
+        初始化状态转移矩阵 A 的对数形式
+
+        A 是 SSM 中控制状态衰减的核心矩阵（需为负对角矩阵，确保状态随时间衰减，避免数值爆炸）
+        Mamba 中 A 通过 A_log 间接定义（A = -torch.exp(A_log)），这样可以确保 A 始终为负对角矩阵
+        - A_log 是模型的可学习参数，模型可以根据数据调整不同维度的状态衰减速度
+        - A_log 不应用权重衰减(L2 正则化)，因为A的衰减率需要灵活调整以适应不同时间尺度。
+          权重衰减可能会限制其取值范围，影响模型对长 / 短期依赖的捕捉能力。
+        """
         # S4D real initialization
+        # 生成[1, 2, ..., d_state]的一维张量（长度为d_state），作为A对角线的初始值
+        # 复制d_inner次，得到形状为(d_inner, d_state)的矩阵。即每个行向量都是[1, 2, ..., d_state]
+        # .contiguous() 确保张量在内存中以 “连续” 的方式存储，避免因内存布局不连续导致的后续操作错误或性能问题
         A = torch.arange(1, d_state + 1, dtype=torch.float32, device=device).view(1, -1).repeat(d_inner, 1).contiguous()
         A_log = torch.log(A)  # Keep A_log in fp32
+        # 当需要多个副本（如模型并行或多组状态时）
+        # 通过repeat(copies, 1, 1)将A_log的形状从(d_inner, d_state)扩展为(copies, d_inner, d_state)
         if copies > 0:
             A_log = A_log[None].repeat(copies, 1, 1).contiguous()
+            # 将前两个维度（copies和d_inner）展平为(copies*d_inner, d_state)，便于后续与其他维度对齐
             if merge:
                 A_log = A_log.flatten(0, 1)
+        # 转为可学习参数并禁用权重衰减
         A_log = nn.Parameter(A_log)
         A_log._no_weight_decay = True
         return A_log
 
     @staticmethod
     def D_init(d_inner, copies=-1, device=None, merge=True):
+        """
+        初始化跳跃连接参数 D
+        """
         # D "skip" parameter
         D = torch.ones(d_inner, device=device)
         if copies > 0:
@@ -217,6 +265,9 @@ class mamba_init:
 
     @classmethod
     def init_dt_A_D(cls, d_state, dt_rank, d_inner, dt_scale, dt_init, dt_min, dt_max, dt_init_floor, k_group=4):
+        """
+        批量初始化 dt 投影层、A_log 和 D，支持多组(k_group=4)参数并行
+        """
         # dt proj ============================
         dt_projs = [
             cls.dt_init(dt_rank, d_inner, dt_scale, dt_init, dt_min, dt_max, dt_init_floor)
@@ -231,6 +282,9 @@ class mamba_init:
         Ds = cls.D_init(d_inner, copies=k_group, merge=True) # (K * D)  
         return A_logs, Ds, dt_projs_weight, dt_projs_bias
 
+# ============================================================================================
+# SS2D（Selective Scan 2D）是模型核心，基于 Mamba 的选择性扫描机制处理 2D 图像特征，提供 4 个版本
+# ============================================================================================
 
 # support: v0, v0seq
 class SS2Dv0:
@@ -378,13 +432,16 @@ class SS2Dv0:
 # postfix: _onsigmoid,_onsoftmax,_ondwconv3,_onnone;_nozact,_noz;_oact;_no32;
 # history support: v2,v3;v31d,v32d,v32dc;
 class SS2Dv2:
+    """"
+    专为 2D 序列数据设计，替代 Transformer 注意力机制，以线性时间复杂度处理长距离空间依赖
+    """
     def __initv2__(
         self,
         # basic dims ===========
-        d_model=96,
-        d_state=16,
+        d_model=96,  # 输入输出特征维度
+        d_state=16,  # SSM 状态维度
         ssm_ratio=2.0,
-        dt_rank="auto",
+        dt_rank="auto",  # 时间步长 dt 的投影维度
         act_layer=nn.SiLU,
         # dwconv ===============
         d_conv=3, # < 2 means no conv 
@@ -401,18 +458,24 @@ class SS2Dv2:
         initialize="v0",
         # ======================
         forward_type="v2",
-        channel_first=False,
+        channel_first=False,  # 数据格式（True=NCHW，False=NHWC，适配 2D 图像输入）
         # ======================
         **kwargs,    
     ):
         factory_kwargs = {"device": None, "dtype": None}
         super().__init__()
         self.k_group = 4
+        # 输入 / 输出特征维度
         self.d_model = int(d_model)
+        # SSM 状态维度
         self.d_state = int(d_state)
+        # 中间特征维度
         self.d_inner = int(ssm_ratio * d_model)
+        # 时间步长 dt 的投影维度
         self.dt_rank = int(math.ceil(self.d_model / 16) if dt_rank == "auto" else dt_rank)
+        # 数据格式（True=NCHW，False=NHWC，适配 2D 图像输入）
         self.channel_first = channel_first
+        # 是否添加 3x3 深度卷积（d_conv>1 时启用，捕捉局部空间依赖
         self.with_dconv = d_conv > 1
         Linear = Linear2d if channel_first else nn.Linear
         self.forward = self.forwardv2
@@ -506,6 +569,9 @@ class SS2Dv2:
         # ==============================
         **kwargs,
     ):
+        """
+        核心前向传播：2D 选择性扫描的实现
+        """
         assert selective_scan_backend in [None, "oflex", "mamba", "torch"]
         _scan_mode = dict(cross2d=0, unidi=1, bidi=2, cascade2d=-1).get(scan_mode, None) if isinstance(scan_mode, str) else scan_mode # for debug
         assert isinstance(_scan_mode, int)
@@ -646,6 +712,9 @@ class SS2Dv2:
         return y.to(x.dtype)
 
     def forwardv2(self, x: torch.Tensor, **kwargs):
+        """
+        对外前向接口：完整流程封装
+        """
         x = self.in_proj(x)
         if not self.disable_z:
             x, z = x.chunk(2, dim=(1 if self.channel_first else -1)) # (b, h, w, d)
