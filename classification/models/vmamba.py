@@ -434,34 +434,38 @@ class SS2Dv0:
 class SS2Dv2:
     """"
     专为 2D 序列数据设计，替代 Transformer 注意力机制，以线性时间复杂度处理长距离空间依赖
+    SS2Dv2 将 2D 空间依赖拆解为多个 1D 序列（行、列、对角线等），对每个 1D 序列应用 SSM，再合并结果
+    本质是用 1D SSM 的并行组合，实现 2D 空间依赖的线性复杂度建模
     """
     def __initv2__(
         self,
         # basic dims ===========
-        d_model=96,  # 输入输出特征维度
+        d_model=96,         # 输入输出特征维度
         d_state=16,  # SSM 状态维度
-        ssm_ratio=2.0,
-        dt_rank="auto",  # 时间步长 dt 的投影维度
-        act_layer=nn.SiLU,
+        ssm_ratio=2.0,      # 中间特征维度比例（d_inner = ssm_ratio * d_model）
+        dt_rank="auto",     # 时间步长 dt 的投影维度
+        act_layer=nn.SiLU,  # 激活函数
         # dwconv ===============
-        d_conv=3, # < 2 means no conv 
-        conv_bias=True,
+        d_conv=3,           # 深度卷积核大小（<2则禁用，捕捉局部空间依赖）
+        conv_bias=True,     # 卷积偏置
         # ======================
         dropout=0.0,
-        bias=False,
+        bias=False,         # 全连接层偏置
         # dt init ==============
-        dt_min=0.001,
-        dt_max=0.1,
-        dt_init="random",
-        dt_scale=1.0,
-        dt_init_floor=1e-4,
-        initialize="v0",
+        dt_min=0.001,       # dt最小值（控制状态更新最小速度）
+        dt_max=0.1,         # dt最大值（控制状态更新最大速度）
+        dt_init="random",   # dt初始化方法（"random"或"constant"）
+        dt_scale=1.0,       # dt初始化缩放因子（控制 dt 范围）
+        dt_init_floor=1e-4, # dt初始化下限（避免 dt 过小时数值不稳定）
+        initialize="v0",    # 参数初始化模式
         # ======================
-        forward_type="v2",
+        forward_type="v2",    # 前向传播模式（关联不同后端/扫描方式）
         channel_first=False,  # 数据格式（True=NCHW，False=NHWC，适配 2D 图像输入）
         # ======================
         **kwargs,    
     ):
+        # ======基础变量初始化======
+        # 核心逻辑：适配 2D 数据格式，拆分 “局部依赖（深度卷积）” 和 “长距离依赖（SSM）” 的功能开关
         factory_kwargs = {"device": None, "dtype": None}
         super().__init__()
         self.k_group = 4
@@ -477,10 +481,13 @@ class SS2Dv2:
         self.channel_first = channel_first
         # 是否添加 3x3 深度卷积（d_conv>1 时启用，捕捉局部空间依赖
         self.with_dconv = d_conv > 1
+        # 线性层类型（适配 NCHW / NHWC 格式）
         Linear = Linear2d if channel_first else nn.Linear
+        # 绑定对外前向接口
         self.forward = self.forwardv2
 
-        # tags for forward_type ==============================
+        # ======前向模式解析（后缀与后端绑定）======
+        # 解析forward_type后缀（控制模型行为）
         checkpostfix = self.checkpostfix
         self.disable_force32, forward_type = checkpostfix("_no32", forward_type)
         self.oact, forward_type = checkpostfix("_oact", forward_type)
@@ -488,7 +495,8 @@ class SS2Dv2:
         self.disable_z_act, forward_type = checkpostfix("_nozact", forward_type)
         self.out_norm, forward_type = self.get_outnorm(forward_type, self.d_inner, channel_first)
 
-        # forward_type debug =======================================
+        # 绑定不同前向模式（后端+扫描方式）
+        # 通过 forward_type 灵活切换扫描模式（1D/2D / 级联）和计算后端（mamba/oflex/torch）
         FORWARD_TYPES = dict(
             v01=partial(self.forward_corev2, force_fp32=(not self.disable_force32), selective_scan_backend="mamba", scan_force_torch=True),
             v02=partial(self.forward_corev2, force_fp32=(not self.disable_force32), selective_scan_backend="mamba"),
@@ -506,12 +514,14 @@ class SS2Dv2:
         )
         self.forward_core = FORWARD_TYPES.get(forward_type, None)
 
-        # in proj =======================================
+        # ======核心层初始化（对应 Mamba 数学模块）======
+        # 1. 输入投影层（将d_model映射到中间维度，支持z门控）
         d_proj = self.d_inner if self.disable_z else (self.d_inner * 2)
         self.in_proj = Linear(self.d_model, d_proj, bias=bias)
+        # 激活函数（SiLU默认）
         self.act: nn.Module = act_layer()
         
-        # conv =======================================
+        # 2. 深度卷积层（捕捉局部空间依赖，与SSM互补）
         if self.with_dconv:
             self.conv2d = nn.Conv2d(
                 in_channels=self.d_inner,
@@ -519,29 +529,33 @@ class SS2Dv2:
                 groups=self.d_inner,
                 bias=conv_bias,
                 kernel_size=d_conv,
-                padding=(d_conv - 1) // 2,
+                padding=(d_conv - 1) // 2,  # SAME填充（不改变尺寸）
                 **factory_kwargs,
             )
 
-        # x proj ============================
+        # 3. x_proj层（生成SSM的B/C矩阵：输入投影到R+N+N维度，R=dt_rank，N=d_state）
         self.x_proj = [
             nn.Linear(self.d_inner, (self.dt_rank + self.d_state * 2), bias=False)
             for _ in range(self.k_group)
         ]
         self.x_proj_weight = nn.Parameter(torch.stack([t.weight for t in self.x_proj], dim=0)) # (K, N, inner)
+        # 释放临时变量
         del self.x_proj
         
-        # out proj =======================================
+        # 4. 输出层（中间维度映射回d_model）
         self.out_act = nn.GELU() if self.oact else nn.Identity()
         self.out_proj = Linear(self.d_inner, self.d_model, bias=bias)
         self.dropout = nn.Dropout(dropout) if dropout > 0. else nn.Identity()
 
+        # 5. Mamba核心参数初始化（A/D/dt投影）
         if initialize in ["v0"]:
             self.A_logs, self.Ds, self.dt_projs_weight, self.dt_projs_bias = mamba_init.init_dt_A_D(
                 self.d_state, self.dt_rank, self.d_inner, dt_scale, dt_init, dt_min, dt_max, dt_init_floor, k_group=self.k_group,
             )
         elif initialize in ["v1"]:
             # simple init dt_projs, A_logs, Ds
+            # 直接通路D（可学习）
+            # 增强模型对输入的直接响应能力
             self.Ds = nn.Parameter(torch.ones((self.k_group * self.d_inner)))
             self.A_logs = nn.Parameter(torch.randn((self.k_group * self.d_inner, self.d_state))) # A == -A_logs.exp() < 0; # 0 < exp(A * dt) < 1
             self.dt_projs_weight = nn.Parameter(0.1 * torch.randn((self.k_group, self.d_inner, self.dt_rank))) # 0.1 is added in 0430
@@ -570,24 +584,34 @@ class SS2Dv2:
         **kwargs,
     ):
         """
-        核心前向传播：2D 选择性扫描的实现
+        核心前向传播：2D 选择性扫描实现
         """
         assert selective_scan_backend in [None, "oflex", "mamba", "torch"]
+        # 将扫描模式（scan_mode）统一转换为整数标识
         _scan_mode = dict(cross2d=0, unidi=1, bidi=2, cascade2d=-1).get(scan_mode, None) if isinstance(scan_mode, str) else scan_mode # for debug
         assert isinstance(_scan_mode, int)
+        # dt用softplus激活（保证dt>0）
         delta_softplus = True
         out_norm = self.out_norm
         channel_first = self.channel_first
         to_fp32 = lambda *args: (_a.to(torch.float32) for _a in args)
 
+        # 解析输入维度（NCHW格式：B=批量，D=通道，H=高，W=宽）
         B, D, H, W = x.shape
+        # SSM状态维度
         N = self.d_state
+        # K=分组数，R=dt_rank
         K, D, R = self.k_group, self.d_inner, self.dt_rank
+        # 2D展平为1D序列长度（H×W）
         L = H * W
 
         def selective_scan(u, delta, A, B, C, D=None, delta_bias=None, delta_softplus=True):
+            """
+            选择性扫描函数（Mamba 核心计算）
+            """
             return selective_scan_fn(u, delta, A, B, C, D, delta_bias, delta_softplus, ssoflex, backend=selective_scan_backend)
         
+        # 级联 2D 扫描（scan_mode="cascade2d"，先行后列）
         if _scan_mode == -1:
             x_proj_bias = getattr(self, "x_proj_bias", None)
             def scan_rowcol(
@@ -596,31 +620,49 @@ class SS2Dv2:
                 proj_bias: torch.Tensor, 
                 dt_weight: torch.Tensor, 
                 dt_bias: torch.Tensor, # (2*c)
-                _As: torch.Tensor, # As = -torch.exp(A_logs.to(torch.float))[:2,] # (2*c, d_state)
-                _Ds: torch.Tensor,
-                width = True,
+                _As: torch.Tensor,  # A矩阵（-exp(A_logs)）
+                _Ds: torch.Tensor,  # D矩阵（直接通路）
+                width = True,       # True=处理行，False=处理列
             ):
+                """
+                定义行列扫描子函数（处理单行/单列1D序列）
+                """
                 # x: (B, D, H, W)
                 # proj_weight: (2 * D, (R+N+N))
                 XB, XD, XH, XW = x.shape
+                # 维度重构：将行/列转换为1D序列（批量=B×H/B×W，长度=W/H）
                 if width:
                     _B, _D, _L = XB * XH, XD, XW
+                    # (B, H, D, W) → 按行拆分
+                    # 将 “高度（行数）”H放到通道D前面，方便后续将 “每行” 作为独立单元处理
                     xs = x.permute(0, 2, 1, 3).contiguous()
                 else:
                     _B, _D, _L = XB * XW, XD, XH
+                    # (B, W, D, H) → 按列拆分
+                    # 将 “宽度（列数）”W放到通道D前面，方便后续将 “每列” 作为独立单元处理
                     xs = x.permute(0, 3, 1, 2).contiguous()
+                # 生成正向+反向序列（增强双向依赖捕捉）
+                # xs.flip(dims=[-1])：生成反向序列
+                # torch.stack([xs, xs.flip(...)], dim=2)：在第 2 个维度（从 0 开始计数）上堆叠正向和反向序列
+                # 2：新增的维度，0位置存放正向序列，1位置存放反向序列
                 xs = torch.stack([xs, xs.flip(dims=[-1])], dim=2) # (B, H, 2, D, W)
+
+                # 生成SSM的dt（delta）、B、C矩阵（两种实现：conv1d/einsum）
                 if no_einsum:
+                    # 用conv1d替代einsum（提升速度）
                     x_dbl = F.conv1d(xs.view(_B, -1, _L), proj_weight.view(-1, _D, 1), bias=(proj_bias.view(-1) if proj_bias is not None else None), groups=2)
                     dts, Bs, Cs = torch.split(x_dbl.view(_B, 2, -1, _L), [R, N, N], dim=2)
                     dts = F.conv1d(dts.contiguous().view(_B, -1, _L), dt_weight.view(2 * _D, -1, 1), groups=2)
                 else:
+                    # einsum实现（灵活，适合调试）
                     x_dbl = torch.einsum("b k d l, k c d -> b k c l", xs, proj_weight)
                     if x_proj_bias is not None:
                         x_dbl = x_dbl + x_proj_bias.view(1, 2, -1, 1)
                     dts, Bs, Cs = torch.split(x_dbl, [R, N, N], dim=2)
                     dts = torch.einsum("b k r l, k d r -> b k d l", dts, dt_weight)
 
+                # 维度整理（适配选择性扫描输入格式）
+                # 输入序列u：(_B, 2*D, _L)
                 xs = xs.view(_B, -1, _L)
                 dts = dts.contiguous().view(_B, -1, _L)
                 As = _As.view(-1, N).to(torch.float)
@@ -629,19 +671,24 @@ class SS2Dv2:
                 Ds = _Ds.view(-1)
                 delta_bias = dt_bias.view(-1).to(torch.float)
 
+                # 强制FP32（稳定性）
                 if force_fp32:
                     xs = xs.to(torch.float)
                 dts = dts.to(xs.dtype)
                 Bs = Bs.to(xs.dtype)
                 Cs = Cs.to(xs.dtype)
 
+                # 执行选择性扫描（Mamba核心计算）
                 ys: torch.Tensor = selective_scan(
                     xs, dts, As, Bs, Cs, Ds, delta_bias, delta_softplus
                 ).view(_B, 2, -1, _L)
                 return ys
             
+            # 1. A矩阵初始化（A = -exp(A_logs)，保证状态衰减）
             As = -self.A_logs.to(torch.float).exp().view(4, -1, N)
+            # 层归一化（避免NaN，稳定训练）
             x = F.layer_norm(x.permute(0, 2, 3, 1), normalized_shape=(int(x.shape[1]),)).permute(0, 3, 1, 2).contiguous() # added0510 to avoid nan
+            # 2. 处理行方向（前2组权重专门用于行方向的处理）
             y_row = scan_rowcol(
                 x,
                 proj_weight = self.x_proj_weight.view(4, -1, D)[:2].contiguous(), 
@@ -651,8 +698,10 @@ class SS2Dv2:
                 _As = As[:2].contiguous().view(-1, N),
                 _Ds = self.Ds.view(4, -1)[:2].contiguous().view(-1),
                 width=True,
-            ).view(B, H, 2, -1, W).sum(dim=2).permute(0, 2, 1, 3) # (B,C,H,W)
+            ).view(B, H, 2, -1, W).sum(dim=2).permute(0, 2, 1, 3)  # 合并正向+反向结果
+            # 层归一化
             y_row = F.layer_norm(y_row.permute(0, 2, 3, 1), normalized_shape=(int(y_row.shape[1]),)).permute(0, 3, 1, 2).contiguous() # added0510 to avoid nan
+            # 3. 处理列方向（后2组权重专门用于列方向的处理）
             y_col = scan_rowcol(
                 y_row,
                 proj_weight = self.x_proj_weight.view(4, -1, D)[2:].contiguous().to(y_row.dtype), 
@@ -662,11 +711,14 @@ class SS2Dv2:
                 _As = As[2:].contiguous().view(-1, N),
                 _Ds = self.Ds.view(4, -1)[2:].contiguous().view(-1),
                 width=False,
-            ).view(B, W, 2, -1, H).sum(dim=2).permute(0, 2, 3, 1)
+            ).view(B, W, 2, -1, H).sum(dim=2).permute(0, 2, 3, 1)  # 合并正向+反向结果
             y = y_col
+        # 交叉 2D 扫描（scan_mode="cross2d" 等）
         else:
             x_proj_bias = getattr(self, "x_proj_bias", None)
+            # 2D交叉扫描：将图像拆分为多个方向的1D序列（如行、列、对角线）
             xs = cross_scan_fn(x, in_channel_first=True, out_channel_first=True, scans=_scan_mode, force_torch=scan_force_torch)
+            # 生成dt、B、C矩阵（conv1d/einsum实现）
             if no_einsum:
                 x_dbl = F.conv1d(xs.view(B, -1, L), self.x_proj_weight.view(-1, D, 1), bias=(x_proj_bias.view(-1) if x_proj_bias is not None else None), groups=K)
                 dts, Bs, Cs = torch.split(x_dbl.view(B, K, -1, L), [R, N, N], dim=2)
@@ -680,21 +732,26 @@ class SS2Dv2:
                 if hasattr(self, "dt_projs_weight"):
                     dts = torch.einsum("b k r l, k d r -> b k d l", dts, self.dt_projs_weight)
 
+            # 维度整理
             xs = xs.view(B, -1, L)
             dts = dts.contiguous().view(B, -1, L)
             As = -self.A_logs.to(torch.float).exp() # (k * c, d_state)
             Ds = self.Ds.to(torch.float) # (K * c)
             Bs = Bs.contiguous().view(B, K, N, L)
             Cs = Cs.contiguous().view(B, K, N, L)
+            # dt偏置
             delta_bias = self.dt_projs_bias.view(-1).to(torch.float)
 
+            # 强制FP32
             if force_fp32:
                 xs, dts, Bs, Cs = to_fp32(xs, dts, Bs, Cs)
 
+            # 执行选择性扫描（核心计算）
             ys: torch.Tensor = selective_scan(
                 xs, dts, As, Bs, Cs, Ds, delta_bias, delta_softplus
             ).view(B, K, -1, H, W)
             
+            # 合并多方向扫描结果
             y: torch.Tensor = cross_merge_fn(ys, in_channel_first=True, out_channel_first=True, scans=_scan_mode, force_torch=scan_force_torch)
 
             if getattr(self, "__DEBUG__", False):
@@ -704,36 +761,53 @@ class SS2Dv2:
                     ys=ys, y=y, H=H, W=W,
                 ))
 
+        # 维度恢复（适配2D格式）
         y = y.view(B, -1, H, W)
         if not channel_first:
+            # 转换为NHWC格式：(B, D, H, W) → (B, H, W, D)
             y = y.view(B, -1, H * W).transpose(dim0=1, dim1=2).contiguous().view(B, H, W, -1) # (B, L, C)
+        # 输出归一化
         y = out_norm(y)
 
+        # 适配输入dtype返回
         return y.to(x.dtype)
 
     def forwardv2(self, x: torch.Tensor, **kwargs):
         """
         对外前向接口：完整流程封装
         """
+        # 1. 输入投影（d_model → d_inner 或 2*d_inner）
         x = self.in_proj(x)
+        # 2. 拆分x和z（z门控：类似Transformer的FeedForward门控）
         if not self.disable_z:
+            # 按通道拆分，各占 d_inner
             x, z = x.chunk(2, dim=(1 if self.channel_first else -1)) # (b, h, w, d)
             if not self.disable_z_act:
                 z = self.act(z)
+        # 3. 格式转换（NHWC → NCHW，适配卷积/SSM）
         if not self.channel_first:
             x = x.permute(0, 3, 1, 2).contiguous()
+        # 4. 局部深度卷积（捕捉局部空间依赖）
         if self.with_dconv:
-            x = self.conv2d(x) # (b, d, h, w)
+            x = self.conv2d(x)
+        # 5. 激活函数
         x = self.act(x)
+        # 6. 核心2D选择性扫描（Mamba长距离依赖建模）
         y = self.forward_core(x)
+        # 7. 输出激活
         y = self.out_act(y)
+        # 8. z门控融合（y * z，增强模型表达）
         if not self.disable_z:
             y = y * z
+        # 9. 输出投影+Dropout（d_inner → d_model）
         out = self.dropout(self.out_proj(y))
         return out
 
     @staticmethod
     def get_outnorm(forward_type="", d_inner=192, channel_first=True):
+        """
+        配置输出归一化方式
+        """
         def checkpostfix(tag, value):
             ret = value[-len(tag):] == tag
             if ret:
@@ -742,12 +816,19 @@ class SS2Dv2:
 
         LayerNorm = LayerNorm2d if channel_first else nn.LayerNorm
 
+        # 解析后缀，选择归一化方式
+        # 无归一化
         out_norm_none, forward_type = checkpostfix("_onnone", forward_type)
+        # 深度卷积归一化
         out_norm_dwconv3, forward_type = checkpostfix("_ondwconv3", forward_type)
+        # 卷积 + LayerNorm
         out_norm_cnorm, forward_type = checkpostfix("_oncnorm", forward_type)
+        # Softmax 归一化
         out_norm_softmax, forward_type = checkpostfix("_onsoftmax", forward_type)
+        # Sigmoid 归一化
         out_norm_sigmoid, forward_type = checkpostfix("_onsigmoid", forward_type)
 
+        # 绑定归一化层
         out_norm = nn.Identity()
         if out_norm_none:
             out_norm = nn.Identity()
@@ -775,6 +856,9 @@ class SS2Dv2:
 
     @staticmethod
     def checkpostfix(tag, value):
+        """
+        解析 forward_type 后缀，控制模型行为（如输出归一化方式、是否禁用门控）
+        """
         ret = value[-len(tag):] == tag
         if ret:
             value = value[:-len(tag)]

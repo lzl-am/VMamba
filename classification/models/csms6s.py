@@ -1,3 +1,8 @@
+"""csms6s.py
+
+Mamba 模型核心操作 “选择性扫描（Selective Scan）” 的实现文件
+"""
+
 import time
 import torch
 import warnings
@@ -35,6 +40,13 @@ def selective_scan_torch(
     *args,
     **kwargs
 ):
+    """
+    选择性扫描函数（Mamba 核心计算）
+    核心逻辑：动态衰减 + 逐时间步状态更新
+    1. 通过delta动态调整每个位置的衰减速率和输入贡献权重（实现 “选择性”）
+    2. 通过隐藏状态x的逐时间步更新，建模序列的长距离依赖（实现 “扫描”）
+    3. 所有维度操作（适配、广播、einsum）都是为了保证参数维度一致，确保计算合法性。
+    """
     dtype_in = u.dtype
     Batch, K, N, L = B.shape
     KCdim = u.shape[1]
@@ -52,19 +64,30 @@ def selective_scan_torch(
     u, delta, A, B, C = u.float(), delta.float(), A.float(), B.float(), C.float()
     B = B.view(Batch, K, 1, N, L).repeat(1, 1, Cdim, 1, 1).view(Batch, KCdim, N, L)
     C = C.view(Batch, K, 1, N, L).repeat(1, 1, Cdim, 1, 1).view(Batch, KCdim, N, L)
+    # eltaA和deltaB_u通过 einsum 新增 N（状态维度），最终形状(B,KCdim,L,N)
+    # 是为了让每个时间步（L）、每个状态（N）都能对应独立的衰减速率和输入贡献
+    # 状态衰减项
     deltaA = torch.exp(torch.einsum('bdl,dn->bdln', delta, A))
+    # 输入对状态的贡献项
     deltaB_u = torch.einsum('bdl,bdnl,bdl->bdln', delta, B, u)
     
     if True:
+        # 初始化隐藏状态（全零）
         x = A.new_zeros((Batch, KCdim, N))
+        # 存储每个时间步的输出
         ys = []
         for i in range(L):
+            # 1. 更新隐藏状态x：x_t = 衰减后的x_{t-1} + 输入贡献
             x = deltaA[:, :, i, :] * x + deltaB_u[:, :, i, :]
+            # 2. 计算当前时间步输出y_i：隐藏状态x与C的投影
             y = torch.einsum('bdn,bdn->bd', x, C[:, :, :, i])
             ys.append(y)
+        # 合并所有时间步输出：(B, D, L)
         y = torch.stack(ys, dim=2) # (B, C, L)
-    
+
+    # 可选：添加残差项（y + u*D）
     out = y if D is None else y + u * D.unsqueeze(-1)
+    # 可选：还原为输入数据类型（如float16）
     return out if oflex else out.to(dtype=dtype_in)
 
 
@@ -121,6 +144,9 @@ def selective_scan_fn(
     oflex=True,
     backend=None,
 ):
+    """
+    提供统一的调用接口，屏蔽后端差异（torch 或 CUDA）
+    """
     WITH_CUDA = (WITH_SELECTIVESCAN_OFLEX or WITH_SELECTIVESCAN_CORE or WITH_SELECTIVESCAN_MAMBA)
     fn = selective_scan_torch if backend == "torch" or (not WITH_CUDA) else SelectiveScanCuda.apply
     return fn(u, delta, A, B, C, D, delta_bias, delta_softplus, oflex, backend)
