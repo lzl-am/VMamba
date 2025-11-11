@@ -1315,11 +1315,11 @@ class VSSBlock(nn.Module):
         ssm_ratio=2.0,
         ssm_dt_rank: Any = "auto",
         ssm_act_layer=nn.SiLU,
-        ssm_conv: int = 3,
+        ssm_conv: int = 3,  # SSM 前的卷积核大小
         ssm_conv_bias=True,
         ssm_drop_rate: float = 0,
-        ssm_init="v0",
-        forward_type="v2",
+        ssm_init="v0",      # SSM 参数初始化方式
+        forward_type="v2",  # SSM 前向计算的实现版本
         # =============================
         mlp_ratio=4.0,
         mlp_act_layer=nn.GELU,
@@ -1329,7 +1329,7 @@ class VSSBlock(nn.Module):
         use_checkpoint: bool = False,
         post_norm: bool = False,
         # =============================
-        _SS2D: type = SS2D,
+        _SS2D: type = SS2D,  # SSM 模块的实现类
         **kwargs,
     ):
         super().__init__()
@@ -1338,6 +1338,7 @@ class VSSBlock(nn.Module):
         self.use_checkpoint = use_checkpoint
         self.post_norm = post_norm
 
+        # SSM 分支构建
         if self.ssm_branch:
             self.norm = norm_layer(hidden_dim)
             self.op = _SS2D(
@@ -1364,8 +1365,12 @@ class VSSBlock(nn.Module):
                 channel_first=channel_first,
             )
         
+        # 随机深度层初始化
+        # 用于在训练时随机丢弃当前块的输出（仅对残差连接生效）
+        # 减少块间冗余依赖，增强泛化能力
         self.drop_path = DropPath(drop_path)
         
+        # MLP 分支构建
         if self.mlp_branch:
             _MLP = Mlp if not gmlp else gMlp
             self.norm2 = norm_layer(hidden_dim)
@@ -1375,9 +1380,12 @@ class VSSBlock(nn.Module):
     def _forward(self, input: torch.Tensor):
         x = input
         if self.ssm_branch:
+            # 后归一化
             if self.post_norm:
+                # 先通过SMM模块，再归一化，然后应用随机深度，最后残差连接
                 x = x + self.drop_path(self.norm(self.op(x)))
             else:
+                # 先归一化，再通过SMM模块，然后应用随机深度，最后残差连接
                 x = x + self.drop_path(self.op(self.norm(x)))
         if self.mlp_branch:
             if self.post_norm:
@@ -1388,12 +1396,17 @@ class VSSBlock(nn.Module):
 
     def forward(self, input: torch.Tensor):
         if self.use_checkpoint:
+            # 启用梯度检查点
+            # 不存储_forward中的中间激活值，反向传播时重新计算，从而节省显存
             return checkpoint.checkpoint(self._forward, input)
         else:
             return self._forward(input)
 
 
 class VSSM(nn.Module):
+    """
+    基于VSSBlock构建的端到端视觉分类模型
+    """
     def __init__(
         self, 
         patch_size=4, 
@@ -1519,8 +1532,15 @@ class VSSM(nn.Module):
 
     @staticmethod
     def _pos_embed(embed_dims, patch_size, img_size):
+        """
+        位置编码生成
+        """
+        # 计算Patch网格的高和宽：图像尺寸 ÷ Patch尺寸（如224÷4=56，即56x56个Patch）
         patch_height, patch_width = (img_size // patch_size, img_size // patch_size)
+        # 创建位置编码参数：形状(1, embed_dims, patch_height, patch_width)，初始值全0
+        # nn.Parameter标记为可学习参数（训练时会更新）
         pos_embed = nn.Parameter(torch.zeros(1, embed_dims, patch_height, patch_width))
+        # 用截断正态分布初始化位置编码：标准差0.02（避免极端值，稳定训练）
         trunc_normal_(pos_embed, std=0.02)
         return pos_embed
 
@@ -1536,6 +1556,9 @@ class VSSM(nn.Module):
     # used in building optimizer
     @torch.jit.ignore
     def no_weight_decay(self):
+        """
+        指定pos_embed（位置编码）不参与权重衰减，避免训练时位置信息被过度调整
+        """
         return {"pos_embed"}
 
     # used in building optimizer
@@ -1616,9 +1639,13 @@ class VSSM(nn.Module):
         _SS2D=SS2D,
         **kwargs,
     ):
+        """
+        构建单个层级的 “VSSBlock序列 + 下采样”
+        """
         # if channel first, then Norm and Output are both channel_first
         depth = len(drop_path)
         blocks = []
+        # 循环创建depth个VSSBlock
         for d in range(depth):
             blocks.append(VSSBlock(
                 hidden_dim=dim, 
@@ -1642,22 +1669,30 @@ class VSSM(nn.Module):
                 _SS2D=_SS2D,
             ))
         
+        # 将VSSBlock序列与下采样模块封装为nn.Sequential，确保执行顺序（先块计算，再下采样）
         return nn.Sequential(OrderedDict(
             blocks=nn.Sequential(*blocks,),
             downsample=downsample,
         ))
 
     def forward(self, x: torch.Tensor):
+        # 1. 图像→Patch特征（B,C,H,W/B,H,W,C）
         x = self.patch_embed(x)
         if self.pos_embed is not None:
+            # 2. 加位置编码（适配数据格式）
             pos_embed = self.pos_embed.permute(0, 2, 3, 1) if not self.channel_first else self.pos_embed
             x = x + pos_embed
         for layer in self.layers:
+            # 3. 逐层特征提取（VSSBlock计算 + 下采样）
             x = layer(x)
+        # 4. 特征→分类结果（归一化→池化→展平→全连接）
         x = self.classifier(x)
         return x
 
     def flops(self, shape=(3, 224, 224), verbose=True):
+        """
+        统计模型的浮点运算量（GFLOPs），用于评估模型复杂度
+        """
         # shape = self.__input_shape__[1:]
         supported_ops={
             "aten::silu": None, # as relu is in _IGNORED_OPS
@@ -1682,7 +1717,9 @@ class VSSM(nn.Module):
 
     # used to load ckpt from previous training code
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-
+        """
+        加载早期版本模型的权重时，处理参数名不匹配问题
+        """
         def check_name(src, state_dict: dict = state_dict, strict=False):
             if strict:
                 if prefix + src in list(state_dict.keys()):
